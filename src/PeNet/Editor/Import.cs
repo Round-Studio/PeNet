@@ -35,22 +35,34 @@ public partial class PeFile
         var importRva = ImageNtHeaders.OptionalHeader.DataDirectory[(int)DataDirectoryType.Import].VirtualAddress;
         var importSize = ImageNtHeaders.OptionalHeader.DataDirectory[(int)DataDirectoryType.Import].Size;
 
-        ImageSectionHeader GetImportSection()
-        {
-            return ImageSectionHeaders.First(sh => sh.VirtualAddress + sh.VirtualSize >= importRva);
-        }
-
         int EstimateAdditionalNeededSpace()
         {
-            return additionalImports.Select(ai => ai.Functions).Count() * 64;
+            var total = 0;
+            foreach (var ai in additionalImports)
+            {
+                // Module name + null terminator
+                total += Encoding.ASCII.GetByteCount(ai.Module) + 1;
+                foreach (var f in ai.Functions)
+                {
+                    // Hint(2) + name + null terminator + 4 bytes zero padding (see AddImpByNames)
+                    total += Encoding.ASCII.GetByteCount(f) + 7;
+                }
+
+                // Thunk data for each function + terminating zero thunk
+                total += (ai.Functions.Count + 1) * sizeOfThunkData;
+            }
+
+            return total;
         }
 
-        var impSection = GetImportSection();
         var newUnalignedRawSecSize = EstimateAdditionalNeededSpace();
 
         // First copy the current import descriptor array to the start of the new section to have enough space to
         // add additional import descriptors.
-        AddSection(".addImp", (int)(impSection!.SizeOfRawData + newUnalignedRawSecSize),
+        // Only allocate the bytes actually copied/written (original import directory + new descriptors +
+        // new import data) instead of the whole containing section's raw size, which bloats the file by
+        // tens of megabytes for large images where imports live in a huge .rdata section.
+        AddSection(".addImp", (int)(importSize + sizeOfImpDesc * numAddImpDescs + newUnalignedRawSecSize),
             (ScnCharacteristicsType)0xC0000000);
         var newImpSec = ImageSectionHeaders.First(sh => sh.Name == ".addImp");
         var oldImpDescBytes = RawFile.AsSpan(importRva.RvaToOffset(ImageSectionHeaders), importSize);
@@ -140,7 +152,7 @@ public partial class PeFile
 
             _ = new ImageImportDescriptor(RawFile, paIdesc)
             {
-                Name = paName.OffsetToRva(ImageSectionHeaders),
+                Name = paName.OffsetToRva(ImageSectionHeaders!),
                 OriginalFirstThunk = 0,
                 FirstThunk = thunkAdrs.OffsetToRva(ImageSectionHeaders),
                 ForwarderChain = 0,
